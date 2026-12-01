@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>3D River Level (+1m) Flood Visualization</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0b1320; color: #e2e8f0; }
+    #glWrap { position: fixed; inset: 0; }
+    .hud-top-left { position: fixed; top: 14px; left: 14px; background: rgba(15,23,42,0.88); border: 1px solid #334155; border-radius: 10px; padding: 10px 14px; z-index: 10; }
+    .hud-top-right { position: fixed; top: 14px; right: 14px; background: rgba(15,23,42,0.88); border: 1px solid #334155; border-radius: 10px; padding: 10px 16px; z-index: 10; text-align: right; }
+    .hud-bottom { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: rgba(15,23,42,0.92); border: 1px solid #334155; border-radius: 12px; padding: 10px 16px; display: flex; align-items: center; gap: 10px; z-index: 10; flex-wrap: wrap; }
+    .btn { border: none; border-radius: 6px; padding: 6px 12px; font-weight: 700; font-size: 12.5px; cursor: pointer; background: #334155; color: #f8fafc; }
+    .btn-blue { background: #2563eb; }
+    .btn-green { background: #059669; }
+    select { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="glWrap"><div style="color:#38bdf8;padding:40px;font-size:15px;">Loading 3D Terrain &amp; Flood Mesh...</div></div>
+
+  <div class="hud-top-left">
+    <div id="demTitle" style="font-size:13px;font-weight:700;color:#38bdf8;">3D River Flood Explorer</div>
+    <div style="font-size:11px;color:#94a3b8;margin-top:2px;">Drag to orbit • Scroll to zoom • Right-drag to pan</div>
+  </div>
+
+  <div class="hud-top-right">
+    <div style="font-size:11px;color:#94a3b8;">3D River Water Rise</div>
+    <div id="vLevel" style="font-size:24px;font-weight:800;color:#38bdf8;">+0 m</div>
+    <div id="vArea" style="font-size:12px;color:#bae6fd;font-weight:600;"></div>
+  </div>
+
+  <div class="hud-bottom">
+    <button class="btn" id="btnMinus">- 1 m</button>
+    <input id="slLevel" type="range" min="0" max="15" step="1" value="0" style="width:180px;accent-color:#38bdf8;" />
+    <button class="btn btn-blue" id="btnPlus">+ 1 m</button>
+    <button class="btn btn-green" id="btnAuto">▶ Auto-Rise</button>
+    <select id="selSpeed" title="Seconds per +1m level">
+      <option value="0.5">0.5s / 1m</option>
+      <option value="1" selected>1s / 1m</option>
+      <option value="2">2s / 1m</option>
+      <option value="3">3s / 1m</option>
+      <option value="5">5s / 1m</option>
+    </select>
+    <span style="font-size:12px;color:#94a3b8;">Exag:</span>
+    <input id="slExag" type="range" min="1" max="5" step="0.5" value="2" style="width:85px;accent-color:#38bdf8;" />
+  </div>
+
+  <script src="/three.min.js"></script>
+  <script src="/OrbitControls.js"></script>
+  <script>
+    let threeCtx = null, ex3d = 2, currentLevel = 0, areaByM = {}, autoTimer = null;
+
+    function rampColor(t) {
+      if (t < 0.25) { const k = t / 0.25; return [0.16 + 0.16*k, 0.34 + 0.12*k, 0.18 + 0.04*k]; }
+      if (t < 0.65) { const k = (t - 0.25) / 0.40; return [0.32 + 0.18*k, 0.46 - 0.08*k, 0.22 + 0.10*k]; }
+      const k = (t - 0.65) / 0.35; return [0.50 + 0.42*k, 0.38 + 0.54*k, 0.32 + 0.62*k];
+    }
+
+    function setLevel(lvl) {
+      currentLevel = Math.max(0, Math.min(15, Math.round(lvl)));
+      document.getElementById('slLevel').value = currentLevel;
+      document.getElementById('vLevel').textContent = `+${currentLevel} m`;
+      const totHa = Number(areaByM[String(currentLevel)] || 0);
+      const prevHa = currentLevel > 0 ? Number(areaByM[String(currentLevel - 1)] || 0) : 0;
+      document.getElementById('vArea').textContent =
+        `Total: ${totHa.toLocaleString()} ha (+${Math.round(Math.max(0, totHa - prevHa)).toLocaleString()} ha new)`;
+      update3DMesh();
+    }
+
+    function update3DMesh() {
+      if (!threeCtx) return;
+      const { w, h, z, hand, lo, hi, ox, oz, dx, spanM, tGeo, tPos, wGeo, wPos, wCol, skirtEdges, skirtPos, skirtGeo, baseMesh } = threeCtx;
+      const Y = v => (v - lo) * ex3d;
+      const baseY = -Math.max(spanM * 0.04, (hi - lo) * ex3d * 0.12);
+      baseMesh.position.y = baseY;
+
+      for (let i = 0; i < w * h; i++) {
+        tPos.setY(i, Y(z[i]));
+        const hv = hand[i];
+        if (currentLevel > 0 && hv <= currentLevel) {
+          const depth = currentLevel - hv;
+          wPos.setY(i, Y(z[i] + Math.max(0.3, depth * 1.35)) + 1.2);
+          if (hv > currentLevel - 1) {
+            wCol[i * 4] = 0.22; wCol[i * 4 + 1] = 0.74; wCol[i * 4 + 2] = 0.97; wCol[i * 4 + 3] = 0.88;
+          } else {
+            wCol[i * 4] = 0.08; wCol[i * 4 + 1] = 0.30; wCol[i * 4 + 2] = 0.88; wCol[i * 4 + 3] = 0.88;
+          }
+        } else {
+          wPos.setY(i, Y(z[i]) - 25);
+          wCol[i * 4 + 3] = 0;
+        }
+      }
+      tPos.needsUpdate = true; tGeo.computeVertexNormals();
+      wPos.needsUpdate = true; wGeo.attributes.color.needsUpdate = true; wGeo.computeVertexNormals();
+
+      let p = 0;
+      for (let ei = 0; ei < 4; ei++) {
+        const edge = skirtEdges[ei];
+        for (let k = 0; k < edge.length; k++) {
+          const idx = edge[k], gx = idx % w, gy = (idx / w) | 0;
+          const wx = ox + gx * dx, wz = oz + gy * dx, wy = Y(z[idx]);
+          skirtPos[p * 3] = wx; skirtPos[p * 3 + 1] = wy; skirtPos[p * 3 + 2] = wz; p++;
+          skirtPos[p * 3] = wx; skirtPos[p * 3 + 1] = baseY; skirtPos[p * 3 + 2] = wz; p++;
+        }
+      }
+      skirtGeo.attributes.position.needsUpdate = true;
+      skirtGeo.computeVertexNormals();
+    }
+
+    async function init() {
+      const res = await fetch('/scene_data.json?t=' + Date.now());
+      const d = await res.json();
+      areaByM = d.area_by_m || {};
+      document.getElementById('demTitle').textContent = d.title || '3D River Flood Explorer';
+
+      const wrap = document.getElementById('glWrap');
+      wrap.innerHTML = '';
+
+      const w = d.w, h = d.h, dx = d.cell, z = d.z, hand = d.hand;
+      let lo = Infinity, hi = -Infinity;
+      for (let i = 0; i < z.length; i++) { if (z[i] < lo) lo = z[i]; if (z[i] > hi) hi = z[i]; }
+
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+      renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+      wrap.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x0b1320);
+      const spanM = Math.max(w, h) * dx;
+      scene.fog = new THREE.Fog(0x0b1320, spanM * 1.8, spanM * 5);
+
+      const camera = new THREE.PerspectiveCamera(45, wrap.clientWidth / wrap.clientHeight, 10, spanM * 10);
+      camera.position.set(0, spanM * 0.55, spanM * 0.85);
+      const controls = new THREE.OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.maxPolarAngle = Math.PI * 0.49;
+
+      scene.add(new THREE.HemisphereLight(0xdbeafe, 0x334155, 0.78));
+      const sun = new THREE.DirectionalLight(0xfff7ed, 1.15);
+      sun.position.set(-spanM, spanM * 1.2, -spanM * 0.6);
+      scene.add(sun);
+
+      const tGeo = new THREE.PlaneGeometry((w - 1) * dx, (h - 1) * dx, w - 1, h - 1);
+      tGeo.rotateX(-Math.PI / 2);
+      const tPos = tGeo.attributes.position;
+      const tCol = new Float32Array(w * h * 3);
+      const spanZ = Math.max(1, hi - lo);
+      for (let i = 0; i < w * h; i++) {
+        const c = rampColor((z[i] - lo) / spanZ);
+        tCol[i * 3] = c[0]; tCol[i * 3 + 1] = c[1]; tCol[i * 3 + 2] = c[2];
+      }
+      tGeo.setAttribute('color', new THREE.BufferAttribute(tCol, 3));
+      const tMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.90 });
+      scene.add(new THREE.Mesh(tGeo, tMat));
+
+      if (d.has_sat) {
+        new THREE.TextureLoader().load('/sat_texture.jpg?t=' + Date.now(), tex => {
+          tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tMat.map = tex;
+          tMat.vertexColors = false;
+          tMat.needsUpdate = true;
+        });
+      }
+
+      const wGeo = new THREE.PlaneGeometry((w - 1) * dx, (h - 1) * dx, w - 1, h - 1);
+      wGeo.rotateX(-Math.PI / 2);
+      const wPos = wGeo.attributes.position;
+      const wCol = new Float32Array(w * h * 4);
+      wGeo.setAttribute('color', new THREE.BufferAttribute(wCol, 4));
+      scene.add(new THREE.Mesh(wGeo, new THREE.MeshStandardMaterial({ vertexColors: true, transparent: true, roughness: 0.15, metalness: 0.15, side: THREE.DoubleSide })));
+
+      const ox = -(w - 1) * dx / 2, oz = -(h - 1) * dx / 2;
+      const skirtEdges = [
+        Array.from({ length: w }, (_, i) => i),
+        Array.from({ length: h }, (_, j) => j * w + (w - 1)),
+        Array.from({ length: w }, (_, i) => (h - 1) * w + (w - 1 - i)),
+        Array.from({ length: h }, (_, j) => (h - 1 - j) * w)
+      ];
+      let sv = 0; skirtEdges.forEach(e => sv += e.length * 2);
+      const skirtPos = new Float32Array(sv * 3), skirtCol = new Float32Array(sv * 3), skirtIdx = [];
+      let vOff = 0;
+      skirtEdges.forEach(e => {
+        for (let k = 0; k < e.length - 1; k++) {
+          const t0 = vOff + k * 2, b0 = t0 + 1, t1 = t0 + 2, b1 = t0 + 3;
+          skirtIdx.push(t0, b0, t1, t1, b0, b1);
+        }
+        vOff += e.length * 2;
+      });
+      let p = 0;
+      skirtEdges.forEach(e => e.forEach(() => {
+        skirtCol[p * 3] = 0.24; skirtCol[p * 3 + 1] = 0.18; skirtCol[p * 3 + 2] = 0.12; p++;
+        skirtCol[p * 3] = 0.12; skirtCol[p * 3 + 1] = 0.09; skirtCol[p * 3 + 2] = 0.07; p++;
+      }));
+      const skirtGeo = new THREE.BufferGeometry();
+      skirtGeo.setAttribute('position', new THREE.BufferAttribute(skirtPos, 3));
+      skirtGeo.setAttribute('color', new THREE.BufferAttribute(skirtCol, 3));
+      skirtGeo.setIndex(skirtIdx);
+      scene.add(new THREE.Mesh(skirtGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide })));
+
+      const baseGeo = new THREE.PlaneGeometry((w - 1) * dx, (h - 1) * dx);
+      baseGeo.rotateX(Math.PI / 2);
+      const baseMesh = new THREE.Mesh(baseGeo, new THREE.MeshStandardMaterial({ color: 0x1a1410, roughness: 1 }));
+      scene.add(baseMesh);
+
+      threeCtx = { w, h, z, hand, lo, hi, ox, oz, dx, spanM, tGeo, tPos, wGeo, wPos, wCol, skirtEdges, skirtPos, skirtGeo, baseMesh };
+      setLevel(d.level || 0);
+
+      window.addEventListener('resize', () => {
+        camera.aspect = wrap.clientWidth / wrap.clientHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(wrap.clientWidth, wrap.clientHeight);
+      });
+      (function animate() {
+        requestAnimationFrame(animate);
+        controls.update();
+        renderer.render(scene, camera);
+      })();
+    }
+
+    document.getElementById('btnMinus').onclick = () => setLevel(currentLevel - 1);
+    document.getElementById('btnPlus').onclick = () => setLevel(currentLevel + 1);
+    document.getElementById('slLevel').oninput = e => setLevel(+e.target.value);
+    document.getElementById('slExag').oninput = e => { ex3d = +e.target.value; update3DMesh(); };
+    document.getElementById('btnAuto').onclick = () => {
+      if (autoTimer) { clearInterval(autoTimer); autoTimer = null; document.getElementById('btnAuto').textContent = '▶ Auto-Rise'; return; }
+      if (currentLevel >= 15) setLevel(0);
+      const sec = parseFloat(document.getElementById('selSpeed').value) || 1.0;
+      document.getElementById('btnAuto').textContent = '⏹ Pause';
+      autoTimer = setInterval(() => {
+        if (currentLevel >= 15) { clearInterval(autoTimer); autoTimer = null; document.getElementById('btnAuto').textContent = '▶ Auto-Rise'; return; }
+        setLevel(currentLevel + 1);
+      }, sec * 1000);
+    };
+    document.getElementById('selSpeed').onchange = () => {
+      if (autoTimer) { document.getElementById('btnAuto').click(); document.getElementById('btnAuto').click(); }
+    };
+
+    init();
+  </script>
+</body>
+</html>
